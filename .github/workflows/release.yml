@@ -1,0 +1,277 @@
+name: Build & Publish Release
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing Git tag to build and release (e.g. v2.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build APK, Module & Publish GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository with full history and tags
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Resolve version metadata from tag
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.tag }}" ]; then
+            RAW_TAG="${{ inputs.tag }}"
+          else
+            RAW_TAG="${GITHUB_REF_NAME}"
+          fi
+
+          VERSION_NAME="${RAW_TAG#v}"
+          BASE_SEMVER="$(echo "$VERSION_NAME" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
+          if [[ "$BASE_SEMVER" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            MAJOR="${BASH_REMATCH[1]}"
+            MINOR="${BASH_REMATCH[2]}"
+            PATCH="${BASH_REMATCH[3]}"
+            VERSION_CODE=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
+          else
+            VERSION_CODE=$(( 20100 + GITHUB_RUN_NUMBER ))
+          fi
+
+          IS_PRERELEASE="false"
+          if [[ "$VERSION_NAME" =~ -(alpha|beta|rc|dev|preview) ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          echo "tag_name=${RAW_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=${RAW_TAG}, versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}, prerelease=${IS_PRERELEASE}"
+
+      - name: Run native C++20 protocol & watchdog unit tests
+        shell: bash
+        run: |
+          if ! command -v clang++ >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y clang
+          fi
+          chmod +x ./scripts/run_native_tests.sh
+          ./scripts/run_native_tests.sh
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK, NDK 28 & CMake 3.22.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(which sdkmanager)"
+          fi
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;28.2.13676358" \
+            "cmake;3.22.1"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare optional release keystore
+        id: keystore
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            KS_FILE="${RUNNER_TEMP}/kano-release.jks"
+            echo "$KEYSTORE_BASE64" | tr -d ' \n\r\t' | base64 -d > "$KS_FILE"
+            echo "KEYSTORE_PATH=${KS_FILE}" >> "$GITHUB_ENV"
+            echo "Using configured production release keystore from GitHub Secrets."
+          else
+            echo "No KEYSTORE_BASE64 secret configured; falling back to built-in test signing."
+          fi
+
+      - name: Run Kotlin JUnit tests & build Release APK + Magisk/KernelSU module
+        shell: bash
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          ./gradlew testDebugUnitTest assembleRelease packageMagiskModule \
+            -PversionName="${{ steps.meta.outputs.version_name }}" \
+            -PversionCode="${{ steps.meta.outputs.version_code }}" \
+            --no-daemon
+
+      - name: Clean temporary keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/kano-release.jks"
+
+      - name: Collect release artifacts & compute SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ steps.meta.outputs.version_name }}"
+          mkdir -p dist
+
+          APK_NAME="KanoDHCPv6-v${VER}-universal.apk"
+          ZIP_NAME="KanoDHCPv6-Magisk-KernelSU-v${VER}.zip"
+
+          cp app/build/outputs/apk/release/app-release.apk "dist/${APK_NAME}"
+          cp "app/build/outputs/magisk/${ZIP_NAME}" "dist/${ZIP_NAME}"
+
+          (
+            cd dist
+            sha256sum "${APK_NAME}" "${ZIP_NAME}" > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+
+      - name: Generate changelog & release notes
+        shell: bash
+        env:
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          tag = os.environ["TAG_NAME"]
+          ver = os.environ["VERSION_NAME"]
+          repo = os.environ["REPO"]
+
+          def git_lines(*args: str) -> list[str]:
+              res = subprocess.run(["git", *args], capture_output=True, text=True, check=False)
+              if res.returncode != 0:
+                  return []
+              return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+          # Locate the previous tag before the current tag commit
+          prev_tag = ""
+          desc = subprocess.run(
+              ["git", "describe", "--tags", "--abbrev=0", f"{tag}^"],
+              capture_output=True, text=True, check=False
+          )
+          if desc.returncode == 0 and desc.stdout.strip():
+              prev_tag = desc.stdout.strip()
+
+          rev_range = f"{prev_tag}..{tag}" if prev_tag else tag
+          raw_commits = git_lines("log", rev_range, "--no-merges", "--pretty=format:%h|%s|%an")
+
+          features, fixes, improvements, others = [], [], [], []
+          for entry in raw_commits:
+              parts = entry.split("|", 2)
+              if len(parts) < 3:
+                  continue
+              sha, subj, author = parts
+              lower = subj.lower()
+              line = f"- {subj} (`{sha}`)"
+              if re.match(r"^(feat|feature)(\(.*\))?!?:", lower) or any(k in subj for k in ("新增", "新功能", "支持", "添加")):
+                  features.append(line)
+              elif re.match(r"^(fix|bugfix|hotfix)(\(.*\))?!?:", lower) or any(k in subj for k in ("修复", "解决", "修正")):
+                  fixes.append(line)
+              elif re.match(r"^(perf|refactor|ui|style|enhance)(\(.*\))?!?:", lower) or any(k in subj for k in ("优化", "重构", "加固", "精简", "提升")):
+                  improvements.append(line)
+              else:
+                  others.append(line)
+
+          notes = [f"## KanoDHCPv6 {tag}", ""]
+          if prev_tag:
+              notes.append(f"> 自 `{prev_tag}` 以来的版本变更记录")
+          else:
+              notes.append("> 首个自动构建发布版本")
+          notes.append("")
+
+          def add_section(title: str, items: list[str]) -> None:
+              if items:
+                  notes.append(f"### {title}")
+                  notes.extend(items)
+                  notes.append("")
+
+          add_section("🚀 新特性 (Features)", features)
+          add_section("🐛 问题修复 (Bug Fixes)", fixes)
+          add_section("⚡ 优化与加固 (Improvements)", improvements)
+          add_section("📝 其他变更 (Other Changes)", others)
+
+          if not (features or fixes or improvements or others):
+              notes.extend(["### 📝 变更说明", f"- 发布版本 `{tag}`。", ""])
+
+          apk_name = f"KanoDHCPv6-v{ver}-universal.apk"
+          zip_name = f"KanoDHCPv6-Magisk-KernelSU-v{ver}.zip"
+          sums = Path("dist/SHA256SUMS.txt").read_text(encoding="utf-8").strip()
+
+          notes.extend([
+              "### 📦 安装包选择",
+              f"- **`{apk_name}`（推荐）**：独立 Root 应用安装包（支持 `arm64-v8a` / `armeabi-v7a` / `x86_64`，16KB 页大小对齐），直接安装并在 Magisk / KernelSU / APatch 中授权即可无感工作，无需刷入模块。",
+              f"- **`{zip_name}`（可选）**：配套 Systemless 模块包（内含管理器 APK 与开机 `service.sh` 守护脚本），适用于重度杀后台并拦截开机广播的定制 ROM。",
+              "",
+              "### 🔐 SHA-256 校验值",
+              "```text",
+              sums,
+              "```",
+              "",
+          ])
+
+          if prev_tag:
+              notes.append(f"**完整变更对比 (Full Changelog)**: https://github.com/{repo}/compare/{prev_tag}...{tag}")
+          else:
+              notes.append(f"**提交历史 (Commits)**: https://github.com/{repo}/commits/{tag}")
+
+          out = "\n".join(notes) + "\n"
+          Path("RELEASE_NOTES.md").write_text(out, encoding="utf-8")
+          print(out)
+          PY
+
+      - name: Publish or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          EXTRA_FLAGS=()
+          if [ "$PRERELEASE" = "true" ]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "Updating existing GitHub Release ${TAG_NAME}..."
+            gh release edit "$TAG_NAME" \
+              --title "KanoDHCPv6 ${TAG_NAME}" \
+              --notes-file RELEASE_NOTES.md \
+              "${EXTRA_FLAGS[@]}"
+            gh release upload "$TAG_NAME" dist/* --clobber
+          else
+            echo "Creating new GitHub Release ${TAG_NAME}..."
+            gh release create "$TAG_NAME" dist/* \
+              --verify-tag \
+              --title "KanoDHCPv6 ${TAG_NAME}" \
+              --notes-file RELEASE_NOTES.md \
+              "${EXTRA_FLAGS[@]}"
+          fi

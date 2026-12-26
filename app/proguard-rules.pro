@@ -1,0 +1,5 @@
+-keep class li.lyc.dhcpv6.root.RootDnsBridge { *; }
+-dontwarn android.os.ServiceManager
+-dontwarn android.net.IDnsResolver
+-dontwarn android.net.IDnsResolver$Stub
+-dontwarn android.net.ResolverParamsParcel

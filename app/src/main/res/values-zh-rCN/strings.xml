@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">KanoDHCPv6</string>
+    <string name="tile_stopped">已关闭 · 零残留</string>
+    <string name="tile_starting">正在启动引擎…</string>
+    <string name="tile_slaac_standby">SLAAC 就绪 · 零功耗待机</string>
+    <string name="tile_dormant">无服务 · 省电休眠</string>
+    <string name="tile_probing">正在协商 IPv6…</string>
+</resources>

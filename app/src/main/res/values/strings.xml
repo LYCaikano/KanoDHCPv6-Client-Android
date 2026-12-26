@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">KanoDHCPv6</string>
+    <string name="tile_stopped">Stopped · Clean</string>
+    <string name="tile_starting">Starting engine…</string>
+    <string name="tile_slaac_standby">SLAAC Ready · 0W Standby</string>
+    <string name="tile_dormant">Dormant · Power Save</string>
+    <string name="tile_probing">Negotiating IPv6…</string>
+</resources>
