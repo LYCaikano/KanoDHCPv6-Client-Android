@@ -1,6 +1,6 @@
 id=kanodhcpv6
-name=KanoDHCPv6 无感低功耗引擎
+name=KanoDHCPv6-Client-Android
 version=v2.1.0
 versionCode=20100
-author=KanoDHCPv6 Project
-description=使 Android 无痛无感获得完整 RFC 8415 DHCPv6 能力。基于 epoll+timerfd+NETLINK_ROUTE 零轮询低功耗架构，零系统修改、卸载无残留，配套现代 Material 3 管理器。
+author=yingxi
+description=使 Android 无痛无感获得完整 RFC 8415 DHCPv6 能力。
